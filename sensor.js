@@ -24,8 +24,10 @@
     room: '',
     channelKey: '',
     masterPubKey: '',
-    hubUrl: '',
-    name: 'iPhone 13 (家裡)'
+    name: 'iPhone 13 (家裡)',
+    facing: 'environment',
+    standby: false, // 重新整理後要不要自己回到待命
+    dark: false     // 重新整理前是不是全黑待命
   };
   let boundFp = '';
 
@@ -42,23 +44,49 @@
 
   // 目前受 i17 調用中的唯一連線
   let activePeer = null; // { sessionId, masterId, pc, dc, pendingIce }
+  // WebRTC 打不通時的加密轉送
+  let relay = null; // { sessionId, masterId, via, until, wantVideo, wantAudio, timer, busy }
+  let pcmTap = null; // 收到的麥克風聲音要往哪裡送；沒有轉送時是 null
+
+  // 配對資料同時留在網址的 # 後面：Safari 會清掉 7 天沒人碰的網站資料，
+  // 有網址這一份，重新整理後還是認得 i17。裡面只有公鑰和這支手機自己的通道，沒有私鑰。
+  function saveCfg() {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg)); } catch {}
+    if (!cfg.masterPubKey) return;
+    const hash = new URLSearchParams({
+      room: cfg.room,
+      ckey: cfg.channelKey,
+      mpub: cfg.masterPubKey,
+      ...(cfg.standby ? { on: '1' } : {}),
+      ...(cfg.dark ? { dark: '1' } : {}),
+      ...(cfg.facing === 'user' ? { cam: 'user' } : {})
+    }).toString();
+    if (location.hash.slice(1) !== hash) history.replaceState(null, '', `${location.pathname}#${hash}`);
+  }
 
   async function initCfg() {
     try {
       Object.assign(cfg, JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'));
     } catch {}
 
-    if (location.hash && location.hash.length > 1) {
-      const hp = new URLSearchParams(location.hash.slice(1));
-      if (hp.get('room')) cfg.room = hp.get('room');
-      if (hp.get('ckey')) cfg.channelKey = hp.get('ckey');
-      if (hp.get('mpub')) cfg.masterPubKey = hp.get('mpub');
-      if (hp.get('hub')) cfg.hubUrl = hp.get('hub');
-      history.replaceState(null, '', location.pathname + location.search);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+    const hp = new URLSearchParams(location.hash.slice(1));
+    if (hp.get('room') && hp.get('ckey') && hp.get('mpub')) {
+      if (hp.get('mpub') !== cfg.masterPubKey || hp.get('room') !== cfg.room) {
+        cfg.standby = false; // 換了主控，要有人在現場重新按啟動
+        cfg.dark = false;
+      }
+      cfg.room = hp.get('room');
+      cfg.channelKey = hp.get('ckey');
+      cfg.masterPubKey = hp.get('mpub');
+      if (hp.get('on') === '1') cfg.standby = true;
+      if (hp.get('dark') === '1') cfg.dark = true;
+      if (hp.get('cam') === 'user') cfg.facing = 'user';
     }
+    delete cfg.hubUrl;
+    saveCfg();
 
     $('inputSensorName').value = cfg.name;
+    $('selectCamFacing').value = cfg.facing;
     if (cfg.masterPubKey) {
       boundFp = await pubKeyFingerprint(cfg.masterPubKey);
       $('boundKeyInfo').textContent = `已鎖定唯一主控 i17 公鑰指紋 [${boundFp}]`;
@@ -72,48 +100,49 @@
     if (sensorReady) reportStatus();
   };
 
-  function onBusStatus({ hubConnected, hasHubUrl, mqttConnected }) {
-    const ph = $('pillTailscaleHub');
-    ph.textContent = !hasHubUrl ? 'P37 Hub: 未設定' : hubConnected ? '🟢 P37 Hub: 直連' : '🟡 P37 Hub: 待機';
-    ph.className = hubConnected ? 'pill ok' : hasHubUrl ? 'pill warn' : 'pill';
-
+  function onBusStatus({ mqttConnected }) {
     const pc = $('pillCloudBackup');
     pc.textContent = mqttConnected ? '🟢 加密信令: 在線' : '🟡 加密信令: 連線中';
     pc.className = mqttConnected ? 'pill ok' : 'pill warn';
   }
 
-  async function onBusMessage(msg) {
+  async function onBusMessage(msg, via) {
     if (!sensorReady || !cfg.masterPubKey) return;
+    // 簽章不符、內容被改過或重放的指令，一律靜默丟棄
+    const signed = (act, target, fields) => verifyMasterCommand(msg.auth, cfg.masterPubKey, act, target, replayGuard, fields);
 
     if (msg.type === 'master-discover') {
-      const ok = await verifyMasterCommand(msg.auth, cfg.masterPubKey, 'discover', '*', replayGuard);
-      if (ok) reportStatus();
-    } else if (msg.type === 'master-summon' && msg.targetSensorId === sensorId) {
-      const ok = await verifyMasterCommand(msg.auth, cfg.masterPubKey, 'summon', sensorId, replayGuard);
-      if (!ok) return; // 簽章不符或重放攻擊，直接靜默丟棄
-      await handleMasterSummon(msg);
-    } else if (msg.type === 'webrtc-answer' && msg.targetSensorId === sensorId) {
-      const ok = await verifyMasterCommand(msg.auth, cfg.masterPubKey, 'answer', sensorId, replayGuard);
-      if (!ok || !activePeer || activePeer.sessionId !== msg.sessionId) return;
-      await activePeer.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-      while (activePeer.pendingIce.length) {
-        const c = activePeer.pendingIce.shift();
-        try { await activePeer.pc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+      if (await signed('discover', '*')) reportStatus();
+      return;
+    }
+    if (msg.type === 'webrtc-ice' && msg.targetId === sensorId) {
+      if (!activePeer || activePeer.sessionId !== msg.sessionId || msg.from !== activePeer.masterId) return;
+      if (activePeer.pc.remoteDescription) {
+        try { await activePeer.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)); } catch {}
+      } else {
+        activePeer.pendingIce.push(msg.candidate);
       }
-    } else if (msg.type === 'webrtc-ice' && msg.targetId === sensorId) {
-      if (activePeer && activePeer.sessionId === msg.sessionId) {
-        if (activePeer.pc.remoteDescription) {
-          try { await activePeer.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)); } catch {}
-        } else {
-          activePeer.pendingIce.push(msg.candidate);
-        }
+      return;
+    }
+    if (msg.targetSensorId !== sensorId) return;
+
+    if (msg.type === 'master-summon') {
+      if (await signed('summon', sensorId, [msg.sessionId, msg.wantVideo, msg.wantAudio])) await handleMasterSummon(msg);
+    } else if (msg.type === 'webrtc-answer') {
+      if (!msg.sdp || !(await signed('answer', sensorId, [msg.sessionId, msg.sdp.sdp]))) return;
+      const peer = activePeer;
+      if (!peer || peer.sessionId !== msg.sessionId || peer.pc.signalingState !== 'have-local-offer') return;
+      await peer.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+      while (peer.pendingIce.length) {
+        const c = peer.pendingIce.shift();
+        try { await peer.pc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
       }
-    } else if (msg.type === 'master-hangup' && msg.targetSensorId === sensorId) {
-      const ok = await verifyMasterCommand(msg.auth, cfg.masterPubKey, 'hangup', sensorId, replayGuard);
-      if (ok) closeActivePeerAndSleepTracks();
-    } else if (msg.type === 'master-cmd' && msg.targetSensorId === sensorId) {
-      const ok = await verifyMasterCommand(msg.auth, cfg.masterPubKey, `cmd:${msg.cmd}`, sensorId, replayGuard);
-      if (ok) await executeHardwareCmd(msg.cmd);
+    } else if (msg.type === 'master-relay') {
+      if (await signed('relay', sensorId, [msg.sessionId, msg.wantVideo, msg.wantAudio])) handleMasterRelay(msg, via);
+    } else if (msg.type === 'master-hangup') {
+      if (await signed('hangup', sensorId, [msg.sessionId])) closeActivePeerAndSleepTracks();
+    } else if (msg.type === 'master-cmd') {
+      if (await signed(`cmd:${msg.cmd}`, sensorId)) await executeHardwareCmd(msg.cmd);
     }
   }
 
@@ -134,24 +163,21 @@
     throw err || new Error('無法取得相機或麥克風權限');
   }
 
+  let starting = false;
   async function startSensor() {
     if (!cfg.masterPubKey || !cfg.room || !cfg.channelKey) {
       return alert('尚未綁定主控 i17 公鑰！請先在 i17 主控台產生配對 QR Code，用這支 iPhone 13 掃描開啟。');
     }
+    if (starting) return;
+    starting = true;
     try {
       cfg.name = $('inputSensorName').value.trim() || 'iPhone 13 (家裡)';
-      currentFacing = $('selectCamFacing').value || 'environment';
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+      cfg.facing = $('selectCamFacing').value || 'environment';
+      currentFacing = cfg.facing;
+      cfg.standby = true;
+      saveCfg(); // 要在開相機之前存：開了之後再改網址，有些 iOS 版本會重問權限
 
-      const stream = await acquireMedia(currentFacing);
-      if (localStream) localStream.getTracks().forEach((t) => t.stop());
-      localStream = stream;
-      $('localVideo').srcObject = localStream;
-      $('localPlaceholder').classList.add('hidden');
-
-      // 平時未受 i17 調用前，停用視訊軌輸出節省電力（保留權限常駐，受調用瞬間秒開）
-      setStreamTracksActive(true, true); // 先讓使用者確認構圖 1 秒，進入黑屏或待機時僅按需推流
-      startMeter(localStream);
+      await openMedia();
       await acquireWakeLock();
 
       sensorReady = true;
@@ -165,15 +191,52 @@
       reportStatus();
       if (statusTimer) clearInterval(statusTimer);
       statusTimer = setInterval(reportStatus, 4500);
+      return true;
     } catch (e) {
-      alert('啟動失敗：' + (e.message || e));
+      $('sensorStatePill').textContent = '⚠️ 相機沒打開';
+      $('sensorStatePill').className = 'pill warn';
+      $('localPlaceholder').textContent = `啟動失敗：${e.message || e}。請允許相機和麥克風，再按一次「啟動受控待命」`;
+      return false;
+    } finally {
+      starting = false;
     }
   }
 
+  async function openMedia() {
+    const stream = await acquireMedia(currentFacing);
+    if (localStream) localStream.getTracks().forEach((t) => t.stop());
+    localStream = stream;
+    mutedSince = 0;
+    $('localVideo').srcObject = localStream;
+    $('localPlaceholder').classList.add('hidden');
+    setStreamTracksActive(true, true); // 先讓使用者確認構圖；進入黑屏待命後才停畫面
+    startMeter(localStream);
+  }
+
+  // 每 10 秒看一次：相機被系統收走（來電、別的 App 用相機）就自己重新打開
+  let mutedSince = 0;
+  setInterval(async () => {
+    if (!sensorReady || starting || document.visibilityState !== 'visible') return;
+    const tracks = localStream ? localStream.getTracks() : [];
+    const dead = !tracks.length || tracks.some((t) => t.readyState === 'ended');
+    if (!tracks.some((t) => t.muted)) mutedSince = 0;
+    else if (!mutedSince) mutedSince = Date.now();
+    if (!dead && !(mutedSince && Date.now() - mutedSince > 20000)) return;
+    starting = true;
+    try {
+      closeActivePeerAndSleepTracks();
+      await openMedia();
+      if ($('stealthMask').classList.contains('active')) setStreamTracksActive(false, true);
+    } catch {} finally { starting = false; }
+  }, 10000);
+
   function stopSensor() {
-    sensorReady = false;
+    cfg.standby = false;
+    cfg.dark = false;
+    saveCfg();
     if (statusTimer) clearInterval(statusTimer);
     bus.send('sensor-offline', { sensorId });
+    sensorReady = false;
     closeActivePeerAndSleepTracks();
     if (localStream) {
       localStream.getTracks().forEach((t) => t.stop());
@@ -200,14 +263,69 @@
 
   function closeActivePeerAndSleepTracks() {
     if (activePeer) {
-      try { activePeer.pc.close(); } catch {}
-      activePeer = null;
+      const { pc } = activePeer;
+      activePeer = null; // 先清掉再關，免得關閉事件又繞回來
+      try { pc.close(); } catch {}
     }
+    stopRelay();
     // 若處於黑屏待命且無主控連線，關閉視訊軌編碼降溫省電
     if ($('stealthMask').classList.contains('active')) {
       setStreamTracksActive(false, true);
+      $('localVideo').pause();
+    } else {
+      setStreamTracksActive(true, true);
     }
     $('localStreamBadge').textContent = '目前推流: 休眠省電 (0 kbps)';
+  }
+
+  // ==================== 備援：兩支手機直接連不通時，加密後走信令通道送 ====================
+  function stopRelay() {
+    if (relay) clearInterval(relay.timer);
+    relay = null;
+    pcmTap = null;
+  }
+
+  // i17 每 8 秒重送一次同樣的簽章指令當續約；20 秒沒續約就自己停
+  function handleMasterRelay(msg, via) {
+    if (relay && relay.sessionId === msg.sessionId) {
+      relay.until = Date.now() + 20000;
+      relay.via = via;
+      return;
+    }
+    closeActivePeerAndSleepTracks();
+    const wantVideo = msg.wantVideo !== false;
+    const wantAudio = msg.wantAudio !== false;
+    setStreamTracksActive(wantVideo, wantAudio);
+    const me = relay = { sessionId: msg.sessionId, masterId: msg.from, via, until: Date.now() + 20000, busy: false, timer: null };
+    $('localStreamBadge').textContent = wantVideo ? '🟠 主控 i17 調用影音中（加密轉送）' : '🟠 主控 i17 調用收音中（加密轉送）';
+
+    const v = $('localVideo');
+    const cv = document.createElement('canvas');
+    if (wantVideo) v.play().catch(() => {});
+    if (wantAudio) {
+      if (audioCtx) audioCtx.resume().catch(() => {});
+      pcmTap = (b64) => bus.send('sensor-audio-chunk', { sessionId: me.sessionId, sr: 16000, pcm: b64 }, me.via, true);
+    }
+    me.timer = setInterval(async () => {
+      if (relay !== me) return;
+      if (Date.now() > me.until) return closeActivePeerAndSleepTracks();
+      if (!wantVideo || me.busy || !v.videoWidth) return;
+      me.busy = true;
+      try {
+        const long = 720 / Math.max(v.videoWidth, v.videoHeight);
+        cv.width = Math.round(v.videoWidth * long);
+        cv.height = Math.round(v.videoHeight * long);
+        cv.getContext('2d').drawImage(v, 0, 0, cv.width, cv.height);
+        const blob = await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.5));
+        if (blob && relay === me) await bus.send('sensor-video-frame', { sessionId: me.sessionId, jpg: toB64(new Uint8Array(await blob.arrayBuffer())) }, me.via, true);
+      } catch {} finally { me.busy = false; }
+    }, 220);
+  }
+
+  function toB64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return btoa(bin);
   }
 
   async function handleMasterSummon(msg) {
@@ -255,7 +373,7 @@
       if (st === 'connected') {
         $('localStreamBadge').textContent = wantVideo ? '🟢 主控 i17 調用影音中' : '🎙️ 主控 i17 調用收音中';
       } else if (st === 'failed' || st === 'closed' || st === 'disconnected') {
-        if (st === 'failed' || st === 'closed') closeActivePeerAndSleepTracks();
+        if (st !== 'disconnected' && activePeer && activePeer.pc === pc) closeActivePeerAndSleepTracks();
       }
     };
 
@@ -274,11 +392,12 @@
       name: cfg.name,
       boundFp,
       audioLevel: currentDb,
-      streaming: Boolean(activePeer)
+      streaming: Boolean(activePeer || relay)
     });
   }
 
   async function executeHardwareCmd(cmd) {
+    if (cmd === 'reload') return location.reload();
     if (!localStream) return;
     if (cmd === 'toggle-torch') {
       const vt = localStream.getVideoTracks()[0];
@@ -301,6 +420,8 @@
           ns.getAudioTracks().forEach((t) => t.stop());
           $('localVideo').srcObject = localStream;
           currentFacing = next;
+          cfg.facing = next;
+          try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg)); } catch {}
           $('selectCamFacing').value = next;
           torchOn = false;
         }
@@ -339,6 +460,30 @@
       an.fftSize = 512;
       src.connect(an);
       const arr = new Uint8Array(an.fftSize);
+      // 轉送用的聲音：降到 16 kHz 單聲道，每 0.2 秒一包
+      const sp = audioCtx.createScriptProcessor(4096, 1, 1);
+      const step = audioCtx.sampleRate / 16000;
+      let out = [];
+      let pos = 0;
+      sp.onaudioprocess = (ev) => {
+        if (!pcmTap) { out = []; pos = 0; return; }
+        const inp = ev.inputBuffer.getChannelData(0);
+        for (; pos + step <= inp.length; pos += step) {
+          let sum = 0;
+          let n = 0;
+          for (let i = Math.floor(pos); i < Math.floor(pos + step); i++) { sum += inp[i]; n++; }
+          out.push(Math.max(-1, Math.min(1, n ? sum / n : 0)) * 32767);
+        }
+        pos -= inp.length;
+        if (pos < 0) pos = 0;
+        if (out.length >= 3200) {
+          pcmTap(toB64(new Uint8Array(Int16Array.from(out).buffer)));
+          out = [];
+        }
+      };
+      src.connect(sp);
+      sp.connect(audioCtx.destination);
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
       meterTimer = setInterval(() => {
         an.getByteTimeDomainData(arr);
         let sum = 0;
@@ -389,20 +534,35 @@
     if (keepAliveVid) { try { keepAliveVid.pause(); keepAliveVid.srcObject = null; } catch {} keepAliveVid = null; }
   }
 
+  let hiddenAt = 0;
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && sensorReady) acquireWakeLock();
+    if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
+    if (hiddenAt && Date.now() - hiddenAt > 5000) bus.reconnect();
+    hiddenAt = 0;
+    if (!sensorReady) return;
+    acquireWakeLock();
+    if (audioCtx && audioCtx.state !== 'running') audioCtx.resume().catch(() => {});
+    if (!$('stealthMask').classList.contains('active')) $('localVideo').play().catch(() => {});
   });
+  window.addEventListener('online', () => bus.reconnect());
 
   let driftTimer = null;
   function enterStealth() {
+    cfg.dark = true;
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg)); } catch {}
     $('stealthMask').classList.add('active');
-    $('localVideo').pause();
-    if (!activePeer) setStreamTracksActive(false, true);
+    if (!relay) $('localVideo').pause();
+    if (!activePeer && !relay) setStreamTracksActive(false, true);
+    if (driftTimer) clearInterval(driftTimer);
     driftDot();
     driftTimer = setInterval(driftDot, 20000);
   }
 
   function exitStealth() {
+    if (cfg.dark) {
+      cfg.dark = false;
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg)); } catch {}
+    }
     $('stealthMask').classList.remove('active');
     if (driftTimer) clearInterval(driftTimer);
     if (sensorReady) {
@@ -423,6 +583,13 @@
     $('btnStopSensor').onclick = stopSensor;
     $('btnStealthMode').onclick = enterStealth;
 
+    // 待命中兩分鐘沒人碰螢幕，就自己進全黑待命：省電、不烙印，重新整理後也會自己變黑
+    let lastTouch = Date.now();
+    for (const ev of ['pointerdown', 'keydown']) document.addEventListener(ev, () => { lastTouch = Date.now(); }, { passive: true });
+    setInterval(() => {
+      if (sensorReady && !$('stealthMask').classList.contains('active') && Date.now() - lastTouch > 120000) enterStealth();
+    }, 5000);
+
     let lastTap = 0;
     $('stealthMask').addEventListener('click', () => {
       const now = Date.now();
@@ -431,7 +598,18 @@
     });
 
     if (cfg.room && cfg.channelKey) {
-      await bus.connect(cfg.room, cfg.channelKey, cfg.hubUrl);
+      await bus.connect(cfg.room, cfg.channelKey, '');
+    }
+    // 之前就在待命：重新整理後自己回去，不用等人按。失敗（例如權限沒按）每 30 秒再試
+    if (cfg.standby && cfg.masterPubKey) {
+      const dark = cfg.dark;
+      while (cfg.standby && !sensorReady) {
+        if (document.visibilityState === 'visible' && await startSensor()) {
+          if (dark) enterStealth();
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 30000));
+      }
     }
   })();
 })();

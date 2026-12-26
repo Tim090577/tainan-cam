@@ -9,7 +9,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>i17 單向安全主控台 · 台南遠端監控</title>
   <link rel="manifest" href="./manifest.json" />
-  <link rel="stylesheet" href="./style.css" />
+  <link rel="stylesheet" href="./style.css?v=2.2.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -42,7 +42,7 @@
           </div>
           <div class="field">
             <label for="inputBindPin">P37 首次綁定碼（綁定後即永久銷毀）</label>
-            <input id="inputBindPin" type="text" placeholder="輸入 6 碼一次性綁定碼" autocomplete="off" />
+            <input id="inputBindPin" type="text" placeholder="用綁定連結打開會自動填好" autocomplete="off" />
           </div>
         </div>
 
@@ -56,7 +56,7 @@
 
         <div id="qrBox" class="hidden" style="margin-top: 12px; text-align: center; background: #fff; color: #0f172a; padding: 14px; border-radius: 12px;">
           <div style="font-weight: 700; font-size: 0.86rem; margin-bottom: 8px;">
-            用家裡的 iPhone 13 原生相機掃描此 QR Code（僅含 i17 公鑰，不含私鑰）
+            用家裡的 iPhone 13 相機掃描，並用 Safari 打開（只含 i17 公鑰與 iPhone 13 自己的通道，不含私鑰）
           </div>
           <div id="qrSvgWrap" style="display: inline-block;"></div>
         </div>
@@ -66,7 +66,7 @@
     <!-- 區塊 1: 單向調用 iPhone 13 鏡頭與麥克風 -->
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">📷 單向調用 iPhone 13 鏡頭與麥克風（Tailscale WebRTC 只收不發）</h2>
+        <h2 class="card-title">📷 單向調用 iPhone 13 鏡頭與麥克風（只收不發）</h2>
         <button class="btn btn-sm" id="btnPingSensors" type="button">🔄 呼叫在線感測端</button>
       </div>
 
@@ -77,9 +77,10 @@
       <div style="margin-top: 12px;">
         <div class="video-stage" id="webrtcStage">
           <video id="remoteVideo" playsinline autoplay></video>
+          <img id="relayImg" class="hidden" alt="iPhone 13 轉送畫面" />
           <div class="stage-overlay">
             <span class="stage-badge" id="webrtcConnBadge">待機（未調用）</span>
-            <span class="stage-badge" id="webrtcStatsBadge">i17 上傳流量: 0 B (recvonly)</span>
+            <span class="stage-badge" id="webrtcStatsBadge">i17 只收不發</span>
           </div>
           <div class="stage-placeholder" id="webrtcPlaceholder">
             點選上方 iPhone 13 的「🎥 調用影音」或「🎙️ 僅調用麥克風」，i17 將以私鑰簽章單向喚醒 iPhone 13 串流
@@ -157,9 +158,9 @@
     </section>
   </div>
 
-  <script src="./vendor/mqtt.min.js"></script>
-  <script src="./vendor/qrcode.js"></script>
-  <script src="./common.js"></script>
-  <script src="./i17.js"></script>
+  <script src="./vendor/mqtt.min.js?v=2.2.0"></script>
+  <script src="./vendor/qrcode.js?v=2.2.0"></script>
+  <script src="./common.js?v=2.2.0"></script>
+  <script src="./i17.js?v=2.2.0"></script>
 </body>
 </html>

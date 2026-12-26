@@ -2,10 +2,35 @@
 (() => {
   'use strict';
 
-  const MQTT_SERVERS = [
-    { protocol: 'wss', host: 'broker.emqx.io', port: 8084, path: '/mqtt' },
-    { protocol: 'wss', host: 'broker.hivemq.com', port: 8884, path: '/mqtt' }
+  // 兩台公用中繼站「同時」連。舊版一次只連一台、每次重連就換下一台，
+  // i17 切個 App 再回來就跟 iPhone 13 落在不同台，互相找不到。
+  const RELAYS = [
+    { name: 'emqx', url: 'wss://broker.emqx.io:8084/mqtt' },
+    { name: 'hivemq', url: 'wss://broker.hivemq.com:8884/mqtt' }
   ];
+
+  function backlog(client) {
+    const ws = client.stream && client.stream.socket;
+    return (ws && ws.bufferedAmount) || 0;
+  }
+
+  function openRelay(relay, topic, onReady, onDown, onPayload) {
+    const c = window.mqtt.connect(relay.url, {
+      reconnectPeriod: 3500,
+      connectTimeout: 8000,
+      keepalive: 30,
+      clean: true,
+      // 一定要用原生計時器：預設會開 blob Worker 來計時，被本頁的 CSP 擋掉後保活訊號送不出去，
+      // 中繼站每隔一陣子就把我們踢掉（v2.1 一直斷線的原因之一）
+      timerVariant: 'native',
+      clientId: 'tcz_' + randomCode(12)
+    });
+    c.on('connect', () => c.subscribe(topic, { qos: 0 }, (err) => { if (!err) onReady(c); }));
+    c.on('close', () => onDown(c));
+    c.on('error', () => {});
+    c.on('message', (_t, payload) => onPayload(new TextDecoder().decode(payload)));
+    return c;
+  }
 
   function bufToB64Url(buf) {
     const bytes = new Uint8Array(buf);
@@ -91,7 +116,13 @@
     return record;
   }
 
-  async function signMasterCommand(privateKey, action, target = '*') {
+  async function digestFields(fields) {
+    const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(fields)));
+    return bufToB64Url(d);
+  }
+
+  // fields：這個指令附帶的內容（工作階段、SDP…）。一起簽進去，別人就不能拿簽章去配別的內容。
+  async function signMasterCommand(privateKey, action, target = '*', fields = undefined) {
     const bodyObj = {
       v: 1,
       act: action,
@@ -99,6 +130,7 @@
       ts: Date.now(),
       n: randomCode(10)
     };
+    if (fields !== undefined) bodyObj.h = await digestFields(fields);
     const payloadStr = JSON.stringify(bodyObj);
     const payloadBytes = new TextEncoder().encode(payloadStr);
     const payloadB64 = bufToB64Url(payloadBytes.buffer);
@@ -129,7 +161,7 @@
     }
   }
 
-  async function verifyMasterCommand(tokenStr, spkiB64Url, expectedAction, expectedTarget, replayGuard) {
+  async function verifyMasterCommand(tokenStr, spkiB64Url, expectedAction, expectedTarget, replayGuard, fields = undefined) {
     try {
       if (!tokenStr || !spkiB64Url) return null;
       const parts = String(tokenStr).split('.');
@@ -156,6 +188,7 @@
       if (!body || body.v !== 1) return null;
       if (expectedAction && body.act !== expectedAction) return null;
       if (expectedTarget && body.tgt !== '*' && body.tgt !== expectedTarget) return null;
+      if (fields !== undefined && body.h !== await digestFields(fields)) return null;
       if (replayGuard && !replayGuard.checkAndRecord(body.n, body.ts)) return null;
       return body;
     } catch {
@@ -235,39 +268,48 @@
       this.onMessage = onMessage;
       this.onStatus = onStatus;
       this.crypto = new ChannelCrypto();
+      this.gen = 0; // 每次重連加一；舊連線晚到的事件一律不理
+      this.params = null;
       this.hubWs = null;
       this.hubTimer = null;
-      this.mqttClient = null;
+      this.links = [];
       this.seen = new Set();
       this.hubConnected = false;
-      this.mqttConnected = false;
-      this.closed = false;
       this.hubUrl = '';
     }
 
+    get mqttConnected() { return this.links.some((l) => l.up); }
+    get connected() { return this.hubConnected || this.mqttConnected; }
+
     async connect(room, channelKey, hubUrl) {
       this.disconnect();
-      this.closed = false;
+      const gen = this.gen;
+      this.params = [room, channelKey, hubUrl];
       this.hubUrl = (hubUrl || '').replace(/\/+$/, '');
       await this.crypto.init(room, channelKey);
-      if (this.hubUrl) this._connectHub();
-      this._connectMqtt();
+      if (gen !== this.gen) return;
+      if (this.hubUrl) this._connectHub(gen);
+      this._connectRelays(gen);
       this._emitStatus();
     }
 
+    // 手機從背景回來時，舊連線常常已經死了、看起來卻還連著，所以整組重連
+    reconnect() {
+      return this.params ? this.connect(...this.params) : Promise.resolve();
+    }
+
     disconnect() {
-      this.closed = true;
+      this.gen++;
       if (this.hubTimer) clearTimeout(this.hubTimer);
       if (this.hubWs) {
         try { this.hubWs.close(); } catch {}
         this.hubWs = null;
       }
-      if (this.mqttClient) {
-        try { this.mqttClient.end(true); } catch {}
-        this.mqttClient = null;
+      for (const l of this.links) {
+        try { l.client.end(true); } catch {}
       }
+      this.links = [];
       this.hubConnected = false;
-      this.mqttConnected = false;
       this._emitStatus();
     }
 
@@ -279,56 +321,57 @@
       });
     }
 
-    _connectHub() {
-      if (this.closed || !this.hubUrl) return;
+    _connectHub(gen) {
+      if (gen !== this.gen || !this.hubUrl) return;
+      const retry = () => {
+        if (gen === this.gen) this.hubTimer = setTimeout(() => this._connectHub(gen), 8000);
+      };
       try {
         const ws = new WebSocket(this.hubUrl.replace(/^http/, 'ws') + '/ws');
         this.hubWs = ws;
         ws.onopen = () => {
+          if (gen !== this.gen) return ws.close();
           this.hubConnected = true;
           this._emitStatus();
           if (this.onReady) this.onReady();
         };
-        ws.onmessage = async (ev) => {
-          if (typeof ev.data === 'string') await this._onRaw(ev.data, 'tailscale-hub');
+        ws.onmessage = (ev) => {
+          if (gen === this.gen && typeof ev.data === 'string') this._onRaw(ev.data, 'tailscale-hub');
         };
         ws.onclose = () => {
+          if (gen !== this.gen) return;
           this.hubConnected = false;
           this._emitStatus();
-          if (!this.closed) this.hubTimer = setTimeout(() => this._connectHub(), 3500);
+          retry();
         };
         ws.onerror = () => {};
-      } catch {}
+      } catch { retry(); }
     }
 
-    _connectMqtt() {
-      if (this.closed || !window.mqtt) return;
+    _connectRelays(gen) {
+      if (!window.mqtt) return;
       const topic = `tcam/zt2/${this.crypto.topicHash}`;
-      try {
-        const c = window.mqtt.connect(`wss://${MQTT_SERVERS[0].host}:${MQTT_SERVERS[0].port}${MQTT_SERVERS[0].path}`, {
-          servers: MQTT_SERVERS,
-          reconnectPeriod: 3500,
-          connectTimeout: 8000,
-          clean: true,
-          clientId: 'tcz_' + randomCode(10)
-        });
-        this.mqttClient = c;
-        c.on('connect', () => {
-          this.mqttConnected = true;
+      for (const relay of RELAYS) {
+        const link = { name: relay.name, client: null, up: false };
+        this.links.push(link);
+        link.client = openRelay(relay, topic, () => {
+          if (gen !== this.gen) return;
+          link.up = true;
           this._emitStatus();
-          c.subscribe(topic, { qos: 0 }, () => {
-            if (this.onReady) this.onReady();
-          });
+          if (this.onReady) this.onReady();
+        }, () => {
+          if (gen !== this.gen || !link.up) return;
+          link.up = false;
+          this._emitStatus();
+        }, (raw) => {
+          if (gen === this.gen) this._onRaw(raw, 'cloud-e2ee:' + relay.name);
         });
-        c.on('reconnect', () => { this.mqttConnected = false; this._emitStatus(); });
-        c.on('close', () => { this.mqttConnected = false; this._emitStatus(); });
-        c.on('message', async (_t, payload) => {
-          await this._onRaw(new TextDecoder().decode(payload), 'cloud-e2ee');
-        });
-      } catch {}
+      }
     }
 
-    async send(type, fields = {}) {
+    // via：只走某一條路（量大的畫面用，免得同一張送好幾次）；沒指定就每條都送
+    // droppable：線路塞住時寧可丟掉這一張，也不要越積越慢
+    async send(type, fields = {}, via = '', droppable = false) {
       if (!this.crypto.aesKey) return;
       const pkt = await this.crypto.encrypt({
         id: randomCode(14),
@@ -337,11 +380,13 @@
         type,
         ...fields
       });
-      if (this.hubWs && this.hubWs.readyState === WebSocket.OPEN) {
+      if ((!via || via === 'tailscale-hub') && this.hubWs && this.hubWs.readyState === WebSocket.OPEN) {
         try { this.hubWs.send(pkt); } catch {}
       }
-      if (this.mqttClient && this.mqttConnected) {
-        try { this.mqttClient.publish(`tcam/zt2/${this.crypto.topicHash}`, pkt, { qos: 0 }); } catch {}
+      for (const l of this.links) {
+        if (!l.up || (via && via !== 'cloud-e2ee:' + l.name)) continue;
+        if (droppable && backlog(l.client) > 200000) continue;
+        try { l.client.publish(`tcam/zt2/${this.crypto.topicHash}`, pkt, { qos: 0 }); } catch {}
       }
     }
 
@@ -366,6 +411,8 @@
     verifyMasterCommand,
     ReplayGuard,
     ChannelCrypto,
-    EncryptedBus
+    EncryptedBus,
+    RELAYS,
+    openRelay
   };
 })();
