@@ -2,10 +2,10 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>台南遠端監控中心 · iPhone 13 &amp; P37</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none';" />
+  <title>台南遠端監控 · 單向零信任入口</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="stylesheet" href="./style.css" />
 </head>
@@ -13,215 +13,35 @@
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-dot" id="globalDot"></span>
+        <span class="brand-dot"></span>
         <div>
-          <h1>遠端監控中心</h1>
-          <div class="brand-sub">Tailscale 點對點直連 · iPhone 13 + P37</div>
+          <h1>🛡️ 台南遠端監控（單向零信任架構）</h1>
+          <div class="brand-sub">i17 唯一主控 · P37 與 iPhone 13 單向受控且無法讀取 i17</div>
         </div>
-      </div>
-      <div class="signal-pills">
-        <span class="pill" id="pillTailscaleHub">P37 Hub: 待機</span>
-        <span class="pill" id="pillCloudBackup">加密備援: 連線中</span>
       </div>
     </header>
 
-    <!-- 角色切換 -->
-    <div class="role-tabs">
-      <button class="role-tab active" id="tabViewer" type="button">📱 台南監看端 (i17)</button>
-      <button class="role-tab" id="tabCamera" type="button">📷 家裡攝影機端 (iPhone 13)</button>
-    </div>
-
-    <!-- 配對與通道設定 -->
     <section class="card">
-      <details id="pairingDetails">
-        <summary>🔑 配對房號、加密密碼與 P37 Tailscale 網址（已自動記憶）</summary>
-        <div class="form-grid" style="margin-top: 12px;">
-          <div class="field">
-            <label for="inputRoom">房間代號（兩機相同即可）</label>
-            <input id="inputRoom" type="text" placeholder="例如 tainan-home" autocomplete="off" />
-          </div>
-          <div class="field">
-            <label for="inputSecret">端對端加密密碼（AES-256）</label>
-            <input id="inputSecret" type="password" placeholder="請設定配對密碼" autocomplete="off" />
-          </div>
-          <div class="field">
-            <label for="inputHubUrl">P37 Tailscale HTTPS 網址</label>
-            <input id="inputHubUrl" type="url" placeholder="https://p37.xxxxx.ts.net" autocomplete="off" />
-          </div>
-        </div>
-        <div class="btn-row">
-          <button class="btn btn-primary btn-sm" id="btnSavePairing" type="button">💾 儲存並重連通道</button>
-          <button class="btn btn-sm" id="btnCopyPairLink" type="button">🔗 複製一鍵配對連結（傳給另一支手機）</button>
-          <button class="btn btn-sm" id="btnToggleSecret" type="button">👁️ 顯示密碼</button>
-        </div>
-        <div class="hint" id="pairingHint">
-          提示：配對參數只存在手機瀏覽器本機（或網址 # 錨點），不會上傳到 GitHub。
-        </div>
-      </details>
+      <h2 class="card-title" style="margin-bottom: 8px;">1. 隨身主手機專用（台南 i17）</h2>
+      <div class="hint" style="margin-bottom: 12px;">
+        • 物理隔離：本頁不含任何開啟 i17 相機／麥克風／定位／檔案之程式碼，WebRTC 鎖死只收不發（<code>recvonly</code>）。<br />
+        • 非對稱金鑰：在本機安全區產生不可匯出的 ECDSA P-256 私鑰，只有這支 i17 能簽章調用 P37 與 iPhone 13。
+      </div>
+      <a class="btn btn-primary" href="./i17.html" style="text-decoration: none; width: 100%;">
+        🛡️ 進入 i17 安全主控台
+      </a>
     </section>
 
-    <!-- ==================== 台南監看端 (i17) ==================== -->
-    <main id="panelViewer">
-      <!-- 區塊 1: WebRTC 攝影機 (iPhone 13) -->
-      <section class="card">
-        <div class="card-header">
-          <h2 class="card-title">📷 手機／瀏覽器攝影機（iPhone 13 WebRTC 直連）</h2>
-          <button class="btn btn-sm" id="btnRefreshCameras" type="button">🔄 搜尋在線鏡頭</button>
-        </div>
-
-        <div id="cameraList" class="cam-list">
-          <div class="hint">正在等待家裡的攝影機端（iPhone 13）上線廣播…</div>
-        </div>
-
-        <div id="webrtcViewerBox" style="margin-top: 12px;">
-          <div class="video-stage" id="webrtcStage">
-            <video id="remoteVideo" playsinline autoplay></video>
-            <div class="stage-overlay">
-              <span class="stage-badge" id="webrtcConnBadge">尚未連線</span>
-              <span class="stage-badge" id="webrtcStatsBadge">--</span>
-            </div>
-            <div class="stage-placeholder" id="webrtcPlaceholder">
-              在上方點選在線的 iPhone 13 即可透過 Tailscale 建立 P2P 影音直連
-            </div>
-          </div>
-
-          <button id="btnUnmuteRemote" class="unmute-banner hidden" type="button">
-            🔊 點此開啟 iPhone 13 現場即時收音
-          </button>
-
-          <div class="meter-wrap">
-            <span class="meter-label">現場音量</span>
-            <div class="meter-bar"><div class="meter-fill" id="remoteAudioMeter"></div></div>
-            <span class="stage-badge" id="remoteAudioDb">--</span>
-          </div>
-
-          <div class="btn-row">
-            <button class="btn btn-sm" id="btnRemoteNight" type="button">🌙 夜視增亮: 關</button>
-            <button class="btn btn-sm" id="btnRemoteTorch" type="button">🔦 遠端手電筒</button>
-            <button class="btn btn-sm" id="btnRemoteFlip" type="button">🔄 切換前後鏡</button>
-            <button class="btn btn-sm" id="btnRemoteMute" type="button">🔊 靜音切換</button>
-            <button class="btn btn-sm" id="btnRemoteFullscreen" type="button">⛶ 全螢幕</button>
-            <button class="btn btn-danger btn-sm" id="btnRemoteSiren" type="button">🚨 觸發警報音</button>
-            <button class="btn btn-sm hidden" id="btnRemoteDisconnect" type="button">⏹ 結束觀看</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- 區塊 2: P37 Windows 遠端開啟攝像頭 & 收音 -->
-      <section class="card" id="p37Section">
-        <div class="card-header">
-          <h2 class="card-title">💻 P37 電腦監視器（遠端隨開隨看攝像頭 ＋ 收音）</h2>
-          <button class="btn btn-sm" id="btnP37Scan" type="button">🔄 掃描 P37 硬體</button>
-        </div>
-
-        <div class="hint" id="p37DeviceStatus" style="margin-bottom: 10px;">
-          正在透過 Tailscale 查詢 P37 攝像頭與麥克風狀態…
-        </div>
-
-        <div class="form-grid" style="margin-bottom: 10px;">
-          <div class="field">
-            <label for="selectP37Video">P37 視訊鏡頭</label>
-            <select id="selectP37Video">
-              <option value="">（尚未掃描）</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="selectP37Audio">P37 麥克風收音</label>
-            <select id="selectP37Audio">
-              <option value="">（尚未掃描）</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="video-stage" id="p37Stage">
-          <img id="p37MjpegImg" class="hidden" alt="P37 Live Stream" />
-          <div class="stage-overlay">
-            <span class="stage-badge" id="p37VideoBadge">鏡頭已關閉（不佔用燈號）</span>
-            <span class="stage-badge" id="p37AudioBadge">收音已關閉</span>
-          </div>
-          <div class="stage-placeholder" id="p37Placeholder">
-            點擊下方「🎥 遠端開啟 P37 攝像頭」或「🎙️ 遠端開啟 P37 收音」即可直接從台南連線
-          </div>
-        </div>
-
-        <div class="meter-wrap">
-          <span class="meter-label">P37 音量</span>
-          <div class="meter-bar"><div class="meter-fill" id="p37AudioMeter"></div></div>
-          <span class="stage-badge" id="p37AudioDb">--</span>
-        </div>
-
-        <div class="btn-row">
-          <button class="btn btn-ok btn-sm" id="btnP37ToggleVideo" type="button">🎥 遠端開啟 P37 攝像頭</button>
-          <button class="btn btn-primary btn-sm" id="btnP37ToggleAudio" type="button">🎙️ 遠端開啟 P37 收音</button>
-          <button class="btn btn-sm" id="btnP37Night" type="button">🌙 夜視增亮: 關</button>
-          <button class="btn btn-sm" id="btnP37Fullscreen" type="button">⛶ 全螢幕</button>
-          <button class="btn btn-danger btn-sm" id="btnP37StopAll" type="button">⏹ 全部關閉</button>
-        </div>
-      </section>
-    </main>
-
-    <!-- ==================== 家裡攝影機端 (iPhone 13) ==================== -->
-    <main id="panelCamera" class="hidden">
-      <section class="card">
-        <div class="card-header">
-          <h2 class="card-title">📷 攝影機待命設定（留在家裡的 iPhone 13）</h2>
-          <span class="pill" id="camStatePill">未啟動</span>
-        </div>
-
-        <div class="form-grid" style="margin-bottom: 10px;">
-          <div class="field">
-            <label for="inputCamName">這台攝影機名稱</label>
-            <input id="inputCamName" type="text" value="iPhone 13 (家裡)" />
-          </div>
-          <div class="field">
-            <label for="selectCamFacing">預設使用鏡頭</label>
-            <select id="selectCamFacing">
-              <option value="environment">背面主鏡頭（光圈大、夜間最清楚）</option>
-              <option value="user">前置自拍鏡頭</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="video-stage" id="localStage">
-          <video id="localVideo" playsinline autoplay muted></video>
-          <div class="stage-overlay">
-            <span class="stage-badge" id="localCamBadge">等待啟動鏡頭</span>
-            <span class="stage-badge" id="localViewersBadge">觀看人數: 0</span>
-          </div>
-          <div class="stage-placeholder" id="localPlaceholder">
-            請插上充電線、確認 Tailscale 已開啟，再點下方「啟動攝影機待命」
-          </div>
-        </div>
-
-        <div class="meter-wrap">
-          <span class="meter-label">本機收音</span>
-          <div class="meter-bar"><div class="meter-fill" id="localAudioMeter"></div></div>
-          <span class="stage-badge" id="localAudioDb">--</span>
-        </div>
-
-        <div class="btn-row">
-          <button class="btn btn-ok" id="btnStartCamera" type="button">▶ 啟動攝影機待命</button>
-          <button class="btn" id="btnStealthMode" type="button" disabled>🌑 進入 OLED 全黑省電待命</button>
-          <button class="btn btn-sm" id="btnLocalFlip" type="button" disabled>🔄 切換鏡頭</button>
-          <button class="btn btn-sm" id="btnLocalTorch" type="button" disabled>🔦 測試手電筒</button>
-          <button class="btn btn-danger btn-sm hidden" id="btnStopCamera" type="button">⏹ 停止待命</button>
-        </div>
-
-        <ul class="checklist">
-          <li><strong>必做 1</strong>：iPhone 13 進入「設定 → 螢幕顯示與亮度 → 自動鎖定 → <strong>永不</strong>」（並關閉低耗電模式）。</li>
-          <li><strong>必做 2</strong>：進入「設定 → 一般 → 軟體更新 → 自動更新 → <strong>全部關閉</strong>」（防半夜重開機）。</li>
-          <li><strong>必做 3</strong>：確認 iPhone 13 的 <strong>Tailscale VPN 為 Connected</strong>，啟動後點「🌑 進入 OLED 全黑省電待命」，<strong>切勿按側邊電源鍵鎖屏</strong>！</li>
-        </ul>
-      </section>
-    </main>
+    <section class="card">
+      <h2 class="card-title" style="margin-bottom: 8px;">2. 家裡被控感測端專用（iPhone 13）</h2>
+      <div class="hint" style="margin-bottom: 12px;">
+        • 無任何觀看或控制權限，僅保存 i17 的公鑰，驗簽通過後才單向推送鏡頭與麥克風。<br />
+        • 建議直接用 iPhone 13 相機掃描 i17 主控台產生的配對 QR Code 開啟。
+      </div>
+      <a class="btn" href="./sensor.html" style="text-decoration: none; width: 100%;">
+        📷 進入 iPhone 13 被控感測端
+      </a>
+    </section>
   </div>
-
-  <!-- OLED 全黑防發燙防發現待命遮罩 -->
-  <div class="stealth-mask" id="stealthMask">
-    <div class="stealth-dot" id="stealthDot">● 遠端監控待命中 · 連點兩下螢幕喚醒畫面</div>
-  </div>
-
-  <script src="./vendor/mqtt.min.js"></script>
-  <script src="./app.js"></script>
 </body>
 </html>

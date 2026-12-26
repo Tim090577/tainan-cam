@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' https: wss:; object-src 'none'; base-uri 'none'; form-action 'none';" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>被控感測端 (iPhone 13) · 單向受控模式</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <div>
+          <h1>📷 被控感測端 (iPhone 13)</h1>
+          <div class="brand-sub" id="boundKeyInfo">尚未綁定主控 i17 公鑰</div>
+        </div>
+      </div>
+      <div class="signal-pills">
+        <span class="pill" id="pillTailscaleHub">P37 Hub: 待機</span>
+        <span class="pill" id="pillCloudBackup">加密信令: 待機</span>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">🔒 單向受控待命（無觀看權限、僅接受主控 i17 私鑰簽章調用）</h2>
+        <span class="pill" id="sensorStatePill">未啟動</span>
+      </div>
+
+      <div class="form-grid" style="margin-bottom: 10px;">
+        <div class="field">
+          <label for="inputSensorName">感測端顯示名稱</label>
+          <input id="inputSensorName" type="text" value="iPhone 13 (家裡)" />
+        </div>
+        <div class="field">
+          <label for="selectCamFacing">預設待命鏡頭</label>
+          <select id="selectCamFacing">
+            <option value="environment">背面主鏡頭（光圈最大、夜間最清楚）</option>
+            <option value="user">前置鏡頭</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="video-stage" id="localStage">
+        <video id="localVideo" playsinline autoplay muted></video>
+        <div class="stage-overlay">
+          <span class="stage-badge" id="localCamBadge">請先掃描 i17 配對 QR Code 並啟動待命</span>
+          <span class="stage-badge" id="localStreamBadge">目前推流: 休眠省電 (0 kbps)</span>
+        </div>
+        <div class="stage-placeholder" id="localPlaceholder">
+          啟動後平時不外送任何畫面，僅在台南的 i17 以私鑰簽章調用時才單向推送影音
+        </div>
+      </div>
+
+      <div class="meter-wrap">
+        <span class="meter-label">麥克風測試</span>
+        <div class="meter-bar"><div class="meter-fill" id="localAudioMeter"></div></div>
+        <span class="stage-badge" id="localAudioDb">--</span>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn btn-ok" id="btnStartSensor" type="button">▶ 啟動受控待命</button>
+        <button class="btn" id="btnStealthMode" type="button" disabled>🌑 進入 OLED 全黑待命</button>
+        <button class="btn btn-danger btn-sm hidden" id="btnStopSensor" type="button">⏹ 停止待命</button>
+      </div>
+
+      <ul class="checklist">
+        <li><strong>防實體偷看必開（極重要）</strong>：在 iPhone 13 開啟「設定 → 輔助使用 → <strong>引導使用模式</strong>」並設獨立密碼；點上方進入黑屏待命後<strong>連按三下側邊電源鍵鎖死在此網頁</strong>，就算有人在家拿起 iPhone 13 也完全無法跳回桌面看任何資料！</li>
+        <li><strong>防斷線必設</strong>：「螢幕自動鎖定 → <strong>永不</strong>」、「軟體自動更新 → <strong>全部關閉</strong>」、插牆壁充電頭並確認 Tailscale 為 Connected。</li>
+      </ul>
+    </section>
+  </div>
+
+  <div class="stealth-mask" id="stealthMask">
+    <div class="stealth-dot" id="stealthDot">● 受控待命中 · 連點兩下喚醒設定畫面</div>
+  </div>
+
+  <script src="./vendor/mqtt.min.js"></script>
+  <script src="./common.js"></script>
+  <script src="./sensor.js"></script>
+</body>
+</html>
