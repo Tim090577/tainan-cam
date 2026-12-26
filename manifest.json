@@ -1,0 +1,10 @@
+{
+  "name": "台南遠端監控中心",
+  "short_name": "遠端監控",
+  "description": "iPhone 13 + P37 Tailscale 點對點遠端視訊與收音監控",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#090d16",
+  "orientation": "any"
+}
