@@ -1,4 +1,4 @@
-/* i17 單向安全主控台：物理上絕不呼叫 getUserMedia / geolocation / 檔案讀取，所有對外請求均以不可匯出私鑰簽章並採 recvonly */
+/* i17 單向安全主控台：物理上絕不呼叫相機/麥克風/定位/檔案 API，支援 Tailscale 直連與 AES-256 端對端加密雙通道簽章調用 */
 (() => {
   'use strict';
 
@@ -9,26 +9,29 @@
   ];
 
   const {
+    b64UrlToBuf,
     randomCode,
     pubKeyFingerprint,
     getOrCreateMasterKeyPair,
     signMasterCommand,
+    ChannelCrypto,
     EncryptedBus
   } = window.TainanZeroTrust;
 
   const masterNodeId = 'i17-' + randomCode(8);
   const $ = (id) => document.getElementById(id);
 
-  let masterKeys = null; // { privateKey (non-extractable), pubSpkiB64Url }
+  let masterKeys = null;
   let masterFp = '';
+  let autoPinFromHash = '';
   let cfg = {
     room: '',
     channelKey: '',
     hubUrl: ''
   };
 
-  const sensors = new Map(); // sensorId -> { sensorId, name, masterFp, audioLevel, streaming, via, lastSeen }
-  let activeSession = null; // { sessionId, sensorId, sensorName, pc, pendingIce, statsTimer, lastBytes, lastTs }
+  const sensors = new Map();
+  let activeSession = null;
   let remoteNight = false;
 
   let p37VideoOn = false;
@@ -37,6 +40,13 @@
   let p37AudioWs = null;
   let p37AudioCtx = null;
   let p37NextTime = 0;
+  let p37VideoKeepTimer = null;
+  let p37AudioKeepTimer = null;
+
+  function isSameOriginHub() {
+    const hub = (cfg.hubUrl || '').replace(/\/+$/, '');
+    return Boolean(hub && location.origin === hub);
+  }
 
   function loadCfg() {
     try {
@@ -46,7 +56,10 @@
     if (location.hash && location.hash.length > 1) {
       const hp = new URLSearchParams(location.hash.slice(1));
       if (hp.get('hub')) cfg.hubUrl = hp.get('hub');
-      if (hp.get('pin')) $('inputBindPin').value = hp.get('pin');
+      if (hp.get('pin')) {
+        autoPinFromHash = hp.get('pin').trim();
+        $('inputBindPin').value = autoPinFromHash;
+      }
       history.replaceState(null, '', location.pathname + location.search);
     }
 
@@ -54,7 +67,7 @@
     if (!cfg.channelKey) cfg.channelKey = randomCode(16);
     saveCfg();
     $('inputHubUrl').value = cfg.hubUrl;
-    if (!cfg.hubUrl) {
+    if (!cfg.hubUrl || autoPinFromHash) {
       $('securitySetupDetails').open = true;
     }
   }
@@ -64,7 +77,17 @@
   }
 
   const bus = new EncryptedBus(masterNodeId, onBusMessage, onBusStatus);
-  bus.onReady = () => pingSensors();
+  bus.onReady = async () => {
+    await pingSensors();
+    if (autoPinFromHash) {
+      const pinToUse = autoPinFromHash;
+      autoPinFromHash = '';
+      $('inputBindPin').value = pinToUse;
+      await enrollP37();
+    } else {
+      await scanP37Devices();
+    }
+  };
 
   function onBusStatus({ hubConnected, hasHubUrl, mqttConnected }) {
     const ph = $('pillTailscaleHub');
@@ -75,8 +98,8 @@
       ph.textContent = '🟢 P37 Hub: 直連';
       ph.className = 'pill ok';
     } else {
-      ph.textContent = '🟡 P37 Hub: 待機';
-      ph.className = 'pill warn';
+      ph.textContent = '🟡 P37 Hub: 加密橋接';
+      ph.className = 'pill ok';
     }
 
     const pc = $('pillCloudBackup');
@@ -91,9 +114,8 @@
   }
 
   async function onBusMessage(msg, via) {
-    // 主控端只接受來自感測端的狀態回報與 WebRTC Offer/ICE，絕不執行任何反向指令
     if (msg.type === 'sensor-status') {
-      if (msg.boundFp !== masterFp) return; // 只顯示已綁定這支 i17 公鑰的感測器
+      if (msg.boundFp !== masterFp) return;
       sensors.set(msg.sensorId, {
         sensorId: String(msg.sensorId).slice(0, 32),
         name: String(msg.name || 'iPhone 13').slice(0, 40),
@@ -118,6 +140,24 @@
           activeSession.pendingIce.push(msg.candidate);
         }
       }
+    } else if (msg.type === 'p37-devices') {
+      applyP37DevicesData(msg);
+    } else if (msg.type === 'p37-video-frame') {
+      if (p37VideoOn && msg.jpg) {
+        const img = $('p37MjpegImg');
+        img.src = 'data:image/jpeg;base64,' + msg.jpg;
+        $('p37VideoBadge').textContent = '🟢 P37 加密串流中';
+      }
+    } else if (msg.type === 'p37-audio-chunk') {
+      if (p37AudioOn && msg.pcm && p37AudioCtx) {
+        const bin = atob(msg.pcm);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        playPcmInt16Buffer(bytes.buffer, msg.sr || 16000);
+        $('p37AudioBadge').textContent = '🔊 P37 加密收音中';
+      }
+    } else if (msg.type === 'p37-error') {
+      $('p37DeviceStatus').textContent = `⚠️ P37 回報：${msg.error || '硬體無回應'}`;
     }
   }
 
@@ -143,15 +183,12 @@
 
       const meta = document.createElement('div');
       meta.className = 'cam-meta';
-
       const title = document.createElement('div');
       title.className = 'cam-name';
       title.textContent = `🟢 ${s.name}`;
-
       const sub = document.createElement('div');
       sub.className = 'cam-sub';
-      sub.textContent = `公鑰鎖定 [${masterFp}] · 通道: ${s.via === 'tailscale-hub' ? 'Tailscale' : '加密備援'} · 音量 ${s.audioLevel}%`;
-
+      sub.textContent = `公鑰鎖定 [${masterFp}] · 音量 ${s.audioLevel}%`;
       meta.appendChild(title);
       meta.appendChild(sub);
 
@@ -188,8 +225,6 @@
 
     const sessionId = 's-' + randomCode(12);
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-
-    // 嚴格鎖死單向只收不發 (recvonly)：i17 絕不掛載任何本機音軌或視訊軌
     pc.addTransceiver('video', { direction: 'recvonly' });
     pc.addTransceiver('audio', { direction: 'recvonly' });
 
@@ -279,17 +314,11 @@
     const { pc, pendingIce, sensorId, sessionId } = activeSession;
 
     await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-
-    // 二次強制確保所有 transceiver 均不含外發 track (零資料外流保證)
     for (const sender of pc.getSenders()) {
-      if (sender.track !== null) {
-        await sender.replaceTrack(null);
-      }
+      if (sender.track !== null) await sender.replaceTrack(null);
     }
     for (const tr of pc.getTransceivers()) {
-      if (tr.direction === 'sendrecv' || tr.direction === 'sendonly') {
-        tr.direction = 'recvonly';
-      }
+      if (tr.direction === 'sendrecv' || tr.direction === 'sendonly') tr.direction = 'recvonly';
     }
 
     while (pendingIce.length) {
@@ -322,16 +351,12 @@
         let fps = 0;
 
         stats.forEach((r) => {
-          if (r.type === 'candidate-pair' && (r.nominated || r.state === 'succeeded')) {
-            activeRemoteId = r.remoteCandidateId;
-          }
+          if (r.type === 'candidate-pair' && (r.nominated || r.state === 'succeeded')) activeRemoteId = r.remoteCandidateId;
           if (r.type === 'inbound-rtp' && (r.kind === 'video' || !activeSession.wantVideo)) {
             inBytes += r.bytesReceived || 0;
             if (r.kind === 'video') fps = Math.round(r.framesPerSecond || 0);
           }
-          if (r.type === 'outbound-rtp') {
-            outMediaBytes += r.bytesSent || 0;
-          }
+          if (r.type === 'outbound-rtp') outMediaBytes += r.bytesSent || 0;
         });
 
         if (activeRemoteId && stats.has(activeRemoteId)) {
@@ -370,8 +395,7 @@
         await bus.send('master-hangup', { targetSensorId: sensorId, sessionId, auth });
       }
     }
-    const rv = $('remoteVideo');
-    rv.srcObject = null;
+    $('remoteVideo').srcObject = null;
     $('webrtcPlaceholder').classList.remove('hidden');
     $('webrtcPlaceholder').textContent = '已停止調用（iPhone 13 回到零推流省電待命）';
     $('webrtcConnBadge').textContent = '待機（未調用）';
@@ -383,140 +407,223 @@
   async function sendSignedSensorCmd(cmd) {
     if (!activeSession) return alert('請先點選調用 iPhone 13');
     const auth = await signMasterCommand(masterKeys.privateKey, `cmd:${cmd}`, activeSession.sensorId);
-    await bus.send('master-cmd', {
-      targetSensorId: activeSession.sensorId,
-      cmd,
-      auth
+    await bus.send('master-cmd', { targetSensorId: activeSession.sensorId, cmd, auth });
+  }
+
+  // ==================== P37 公鑰綁定（支援直連 + 跨網加密橋接自動容錯） ====================
+  async function enrollP37OverEncryptedMqtt(pin, auth) {
+    if (!window.mqtt) throw new Error('MQTT 元件未載入');
+    const enc = new ChannelCrypto();
+    await enc.init('enroll-p37', 'pin-' + pin);
+    const topic = `tcam/zt2/${enc.topicHash}`;
+
+    return new Promise((resolve, reject) => {
+      const client = window.mqtt.connect('wss://broker.emqx.io:8084/mqtt', {
+        servers: [
+          { protocol: 'wss', host: 'broker.emqx.io', port: 8084, path: '/mqtt' },
+          { protocol: 'wss', host: 'broker.hivemq.com', port: 8884, path: '/mqtt' }
+        ],
+        connectTimeout: 7000,
+        reconnectPeriod: 0,
+        clean: true,
+        clientId: 'enr_' + randomCode(10)
+      });
+
+      const timer = setTimeout(() => {
+        try { client.end(true); } catch {}
+        reject(new Error('逾時：請確認綁定碼正確且 P37 開機連網中'));
+      }, 8500);
+
+      client.on('connect', () => {
+        client.subscribe(topic, { qos: 0 }, async () => {
+          const pkt = await enc.encrypt({
+            type: 'p37-enroll',
+            bindPin: pin,
+            masterPubKey: masterKeys.pubSpkiB64Url,
+            room: cfg.room,
+            channelKey: cfg.channelKey,
+            auth
+          });
+          client.publish(topic, pkt, { qos: 0 });
+        });
+      });
+
+      client.on('message', async (_t, payload) => {
+        const msg = await enc.decrypt(new TextDecoder().decode(payload));
+        if (msg && msg.type === 'p37-enroll-ack' && msg.ok) {
+          clearTimeout(timer);
+          try { client.end(true); } catch {}
+          resolve(msg);
+        }
+      });
+
+      client.on('error', () => {});
     });
   }
 
-  // ==================== P37 公鑰綁定與簽章單向調用 ====================
   async function enrollP37() {
     const hub = $('inputHubUrl').value.trim().replace(/\/+$/, '');
     const pin = $('inputBindPin').value.trim();
-    if (!hub) return alert('請輸入 P37 Tailscale HTTPS 網址');
     if (!pin) return alert('請輸入 P37 6 碼首次綁定碼');
 
-    cfg.hubUrl = hub;
+    if (hub) cfg.hubUrl = hub;
     saveCfg();
-    await bus.connect(cfg.room, cfg.channelKey, cfg.hubUrl);
+    $('enrollStatus').textContent = '⏳ 正在透過端對端加密通道將此 i17 公鑰鎖定至 P37…';
 
+    const auth = await signMasterCommand(masterKeys.privateKey, 'enroll', 'p37');
+
+    // 1. 若同網域或直連可通，優先嘗試 HTTP 直連 (2.5 秒逾時後自動無縫改走加密 WSS 橋接！)
+    if (hub) {
+      try {
+        const ac = new AbortController();
+        const tid = setTimeout(() => ac.abort(), 2500);
+        const res = await fetch(`${hub}/api/p37/enroll`, {
+          method: 'POST',
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+          headers: { 'Content-Type': 'application/json' },
+          signal: ac.signal,
+          body: JSON.stringify({
+            bindPin: pin,
+            masterPubKey: masterKeys.pubSpkiB64Url,
+            room: cfg.room,
+            channelKey: cfg.channelKey,
+            auth
+          })
+        });
+        clearTimeout(tid);
+        const data = await res.json();
+        if (res.ok) {
+          $('enrollStatus').textContent = `✅ P37 已透過 Tailscale 直連永久鎖定此 i17 公鑰 [${masterFp}]！`;
+          $('inputBindPin').value = '';
+          await scanP37Devices();
+          return;
+        }
+        if (res.status === 403 && data.error) {
+          $('enrollStatus').textContent = `❌ ${data.error}`;
+          return;
+        }
+      } catch {
+        // Safari 跨域阻擋 .ts.net (Load failed) -> 自動進入下方 AES-256 加密 WSS 綁定！
+      }
+    }
+
+    // 2. 跨網 AES-256-GCM 端對端加密綁定（不受 Safari Private Relay 或跨域內網限制影響）
     try {
-      const auth = await signMasterCommand(masterKeys.privateKey, 'enroll', 'p37');
-      const res = await fetch(`${hub}/api/p37/enroll`, {
-        method: 'POST',
-        credentials: 'omit',
-        referrerPolicy: 'no-referrer',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          bindPin: pin,
-          masterPubKey: masterKeys.pubSpkiB64Url,
-          auth
-        })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      $('enrollStatus').textContent = `✅ P37 已永久鎖定此 i17 公鑰 [${masterFp}]！綁定碼已自動銷毀，其他裝置皆無法調用 P37。`;
+      const ack = await enrollP37OverEncryptedMqtt(pin, auth);
+      $('enrollStatus').textContent = `✅ P37 已透過 AES-256 加密通道永久鎖定此 i17 公鑰 [${masterFp}]！綁定碼已銷毀。`;
       $('inputBindPin').value = '';
-      await scanP37Devices();
+      if (ack && (ack.video || ack.audio)) {
+        applyP37DevicesData(ack);
+      } else {
+        await scanP37Devices();
+      }
     } catch (err) {
       $('enrollStatus').textContent = `❌ 綁定失敗：${err.message || err}`;
     }
   }
 
-  async function scanP37Devices() {
-    const statusEl = $('p37DeviceStatus');
-    const hub = (cfg.hubUrl || '').replace(/\/+$/, '');
-    if (!hub || !masterKeys) {
-      statusEl.textContent = '請先展開上方設定填入 P37 Tailscale 網址並完成綁定。';
-      return;
-    }
+  function applyP37DevicesData(data) {
+    const vSel = $('selectP37Video');
+    const aSel = $('selectP37Audio');
+    vSel.textContent = '';
+    aSel.textContent = '';
 
-    statusEl.textContent = '正在以 i17 私鑰簽章查詢 P37 硬體…';
-    try {
-      const auth = await signMasterCommand(masterKeys.privateKey, 'devices', 'p37');
-      const res = await fetch(`${hub}/api/p37/devices?auth=${encodeURIComponent(auth)}`, {
-        cache: 'no-store',
-        credentials: 'omit',
-        referrerPolicy: 'no-referrer'
-      });
-      const data = await res.json();
-      if (res.status === 403) {
-        statusEl.textContent = data.enrolled === false
-          ? '🔒 P37 尚未綁定主控公鑰：請展開上方設定輸入 6 碼首次綁定碼完成鎖定。'
-          : '⛔ P37 拒絕存取（非已綁定的主控私鑰）。';
-        return;
-      }
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-
-      const vSel = $('selectP37Video');
-      const aSel = $('selectP37Audio');
-      vSel.textContent = '';
-      aSel.textContent = '';
-
-      if (data.video && data.video.length) {
-        for (const d of data.video) {
-          const o = document.createElement('option');
-          o.value = d.id;
-          o.textContent = d.name;
-          vSel.appendChild(o);
-        }
-      } else {
+    if (data.video && data.video.length) {
+      for (const d of data.video) {
         const o = document.createElement('option');
-        o.value = '';
-        o.textContent = '（未偵測到 USB 視訊鏡頭）';
+        o.value = d.id;
+        o.textContent = d.name;
         vSel.appendChild(o);
       }
+    } else {
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = '（未偵測到 USB 視訊鏡頭）';
+      vSel.appendChild(o);
+    }
 
-      if (data.audio && data.audio.length) {
-        for (const d of data.audio) {
-          const o = document.createElement('option');
-          o.value = d.id;
-          o.textContent = d.name;
-          aSel.appendChild(o);
-        }
-      } else {
+    if (data.audio && data.audio.length) {
+      for (const d of data.audio) {
         const o = document.createElement('option');
-        o.value = '';
-        o.textContent = '（未偵測到麥克風）';
+        o.value = d.id;
+        o.textContent = d.name;
         aSel.appendChild(o);
       }
+    } else {
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = '（未偵測到麥克風）';
+      aSel.appendChild(o);
+    }
 
-      const vc = (data.video || []).length;
-      const ac = (data.audio || []).length;
-      statusEl.textContent = vc > 0
-        ? `🟢 P37 已驗證此 i17 簽章 · 可調用視訊鏡頭 ${vc} 台、麥克風 ${ac} 組`
-        : `🟢 P37 已驗證此 i17 簽章 · 已就緒麥克風 ${ac} 組（USB 視訊鏡頭目前未插上，可先調用麥克風；插上後點掃描即可開鏡）`;
-    } catch {
-      statusEl.textContent = `🔴 無法連上 P37 (${hub})：請確認 i17 的 Tailscale 已開啟。`;
+    const vc = (data.video || []).length;
+    const ac = (data.audio || []).length;
+    $('p37DeviceStatus').textContent = vc > 0
+      ? `🟢 P37 已驗證此 i17 簽章 · 可調用視訊鏡頭 ${vc} 台、麥克風 ${ac} 組`
+      : `🟢 P37 已驗證此 i17 簽章 · 已就緒麥克風 ${ac} 組（USB 視訊鏡頭目前未插上，可先點下方調用麥克風收音）`;
+  }
+
+  async function scanP37Devices() {
+    if (!masterKeys) return;
+    $('p37DeviceStatus').textContent = '正在以 i17 私鑰簽章查詢 P37 硬體…';
+
+    // 同源時走 HTTP，跨源時同時發送 AES-256 加密簽章查詢（完全避開 Safari 跨域阻擋）
+    const authEnc = await signMasterCommand(masterKeys.privateKey, 'devices', 'p37');
+    await bus.send('p37-cmd', { act: 'devices', auth: authEnc });
+
+    if (isSameOriginHub()) {
+      try {
+        const authHttp = await signMasterCommand(masterKeys.privateKey, 'devices', 'p37');
+        const res = await fetch(`${cfg.hubUrl}/api/p37/devices?auth=${encodeURIComponent(authHttp)}`, {
+          cache: 'no-store',
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer'
+        });
+        if (res.ok) applyP37DevicesData(await res.json());
+      } catch {}
     }
   }
 
   async function toggleP37Video() {
-    const hub = (cfg.hubUrl || '').replace(/\/+$/, '');
-    if (!hub) return alert('請先設定 P37 Tailscale 網址');
     if (p37VideoOn) return stopP37Video();
 
-    let dev = $('selectP37Video').value;
+    const dev = $('selectP37Video').value;
     if (!dev) {
       await scanP37Devices();
-      dev = $('selectP37Video').value;
-      if (!dev) return alert('P37 目前未偵測到 USB 視訊鏡頭，請插好鏡頭後點「簽章掃描 P37 硬體」。');
+      return alert('P37 目前尚未偵測到 USB 視訊鏡頭（若剛插上鏡頭，請等上方狀態顯示「可調用視訊鏡頭 1 台」後再點一次）。');
     }
 
-    const auth = await signMasterCommand(masterKeys.privateKey, 'video', 'p37');
     const img = $('p37MjpegImg');
     p37VideoOn = true;
     $('p37Placeholder').classList.add('hidden');
     img.classList.remove('hidden');
-    $('p37VideoBadge').textContent = '🟢 P37 鏡頭調用中';
+    $('p37VideoBadge').textContent = '🟡 簽章喚醒 P37 鏡頭中…';
     $('btnP37ToggleVideo').textContent = '⏹ 關閉 P37 攝像頭';
     $('btnP37ToggleVideo').className = 'btn btn-danger btn-sm';
-    img.src = `${hub}/api/p37/video.mjpeg?device=${encodeURIComponent(dev)}&auth=${encodeURIComponent(auth)}&t=${Date.now()}`;
+
+    if (isSameOriginHub()) {
+      const auth = await signMasterCommand(masterKeys.privateKey, 'video', 'p37');
+      img.src = `${cfg.hubUrl}/api/p37/video.mjpeg?device=${encodeURIComponent(dev)}&auth=${encodeURIComponent(auth)}&t=${Date.now()}`;
+      $('p37VideoBadge').textContent = '🟢 P37 鏡頭直連中';
+    } else {
+      const auth = await signMasterCommand(masterKeys.privateKey, 'video', 'p37');
+      await bus.send('p37-cmd', { act: 'video', device: dev, auth });
+      if (p37VideoKeepTimer) clearInterval(p37VideoKeepTimer);
+      p37VideoKeepTimer = setInterval(async () => {
+        if (!p37VideoOn) return;
+        const ka = await signMasterCommand(masterKeys.privateKey, 'video-keepalive', 'p37');
+        await bus.send('p37-cmd', { act: 'video-keepalive', device: dev, auth: ka });
+      }, 10000);
+    }
   }
 
   async function stopP37Video() {
     p37VideoOn = false;
+    if (p37VideoKeepTimer) {
+      clearInterval(p37VideoKeepTimer);
+      p37VideoKeepTimer = null;
+    }
     const img = $('p37MjpegImg');
     img.src = '';
     img.classList.add('hidden');
@@ -525,79 +632,89 @@
     $('btnP37ToggleVideo').textContent = '🎥 調用 P37 攝像頭';
     $('btnP37ToggleVideo').className = 'btn btn-ok btn-sm';
 
-    const hub = (cfg.hubUrl || '').replace(/\/+$/, '');
-    if (hub && masterKeys) {
+    if (masterKeys) {
       const auth = await signMasterCommand(masterKeys.privateKey, 'stop-video', 'p37');
-      fetch(`${hub}/api/p37/stop-video?auth=${encodeURIComponent(auth)}`, {
-        method: 'POST',
-        credentials: 'omit',
-        referrerPolicy: 'no-referrer'
-      }).catch(() => {});
+      await bus.send('p37-cmd', { act: 'stop-video', auth });
+      if (isSameOriginHub()) {
+        const auth2 = await signMasterCommand(masterKeys.privateKey, 'stop-video', 'p37');
+        fetch(`${cfg.hubUrl}/api/p37/stop-video?auth=${encodeURIComponent(auth2)}`, {
+          method: 'POST',
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer'
+        }).catch(() => {});
+      }
     }
   }
 
-  async function toggleP37Audio() {
-    const hub = (cfg.hubUrl || '').replace(/\/+$/, '');
-    if (!hub) return alert('請先設定 P37 Tailscale 網址');
-    if (p37AudioOn) return stopP37Audio();
-
-    let dev = $('selectP37Audio').value;
-    if (!dev) {
-      await scanP37Devices();
-      dev = $('selectP37Audio').value;
-      if (!dev) return alert('P37 未偵測到麥克風');
+  function playPcmInt16Buffer(arrayBuf, sampleRate = 16000) {
+    if (!p37AudioCtx) return;
+    const i16 = new Int16Array(arrayBuf);
+    if (!i16.length) return;
+    const f32 = new Float32Array(i16.length);
+    let sum = 0;
+    for (let i = 0; i < i16.length; i++) {
+      const s = i16[i] / 32768;
+      f32[i] = s;
+      sum += s * s;
     }
+    const pct = Math.min(100, Math.round(Math.sqrt(sum / i16.length) * 320));
+    $('p37AudioMeter').style.width = pct + '%';
+    $('p37AudioDb').textContent = pct + '%';
 
-    const auth = await signMasterCommand(masterKeys.privateKey, 'audio', 'p37');
+    const ab = p37AudioCtx.createBuffer(1, f32.length, sampleRate);
+    ab.getChannelData(0).set(f32);
+    const src = p37AudioCtx.createBufferSource();
+    src.buffer = ab;
+    src.connect(p37AudioCtx.destination);
+    const now = p37AudioCtx.currentTime;
+    if (p37NextTime < now || p37NextTime > now + 0.8) p37NextTime = now + 0.08;
+    src.start(p37NextTime);
+    p37NextTime += ab.duration;
+  }
+
+  async function toggleP37Audio() {
+    if (p37AudioOn) return stopP37Audio();
+    const dev = $('selectP37Audio').value || '';
+
     const AC = window.AudioContext || window.webkitAudioContext;
     p37AudioCtx = new AC({ sampleRate: 16000 });
     await p37AudioCtx.resume();
     p37NextTime = 0;
-
-    const wsUrl = hub.replace(/^http/, 'ws') + `/ws/p37-audio?device=${encodeURIComponent(dev)}&auth=${encodeURIComponent(auth)}`;
-    const ws = new WebSocket(wsUrl);
-    ws.binaryType = 'arraybuffer';
-    p37AudioWs = ws;
     p37AudioOn = true;
-    $('p37AudioBadge').textContent = '🟡 簽章驗證收音中…';
+
+    $('p37AudioBadge').textContent = '🟡 簽章喚醒 P37 麥克風…';
     $('btnP37ToggleAudio').textContent = '⏹ 關閉 P37 麥克風';
     $('btnP37ToggleAudio').className = 'btn btn-danger btn-sm';
 
-    ws.onopen = () => {
-      $('p37AudioBadge').textContent = '🔊 P37 麥克風單向接收中';
-    };
-    ws.onmessage = (ev) => {
-      if (!(ev.data instanceof ArrayBuffer) || !p37AudioCtx) return;
-      const i16 = new Int16Array(ev.data);
-      if (!i16.length) return;
-      const f32 = new Float32Array(i16.length);
-      let sum = 0;
-      for (let i = 0; i < i16.length; i++) {
-        const s = i16[i] / 32768;
-        f32[i] = s;
-        sum += s * s;
-      }
-      const pct = Math.min(100, Math.round(Math.sqrt(sum / i16.length) * 320));
-      $('p37AudioMeter').style.width = pct + '%';
-      $('p37AudioDb').textContent = pct + '%';
-
-      const ab = p37AudioCtx.createBuffer(1, f32.length, 16000);
-      ab.getChannelData(0).set(f32);
-      const src = p37AudioCtx.createBufferSource();
-      src.buffer = ab;
-      src.connect(p37AudioCtx.destination);
-      const now = p37AudioCtx.currentTime;
-      if (p37NextTime < now || p37NextTime > now + 0.6) p37NextTime = now + 0.08;
-      src.start(p37NextTime);
-      p37NextTime += ab.duration;
-    };
-    ws.onclose = () => {
-      if (p37AudioOn) stopP37Audio();
-    };
+    if (isSameOriginHub()) {
+      const auth = await signMasterCommand(masterKeys.privateKey, 'audio', 'p37');
+      const ws = new WebSocket(cfg.hubUrl.replace(/^http/, 'ws') + `/ws/p37-audio?device=${encodeURIComponent(dev)}&auth=${encodeURIComponent(auth)}`);
+      ws.binaryType = 'arraybuffer';
+      p37AudioWs = ws;
+      ws.onopen = () => { $('p37AudioBadge').textContent = '🔊 P37 麥克風直連中'; };
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) playPcmInt16Buffer(ev.data, 16000);
+      };
+      ws.onclose = () => { if (p37AudioOn) stopP37Audio(); };
+    } else {
+      const auth = await signMasterCommand(masterKeys.privateKey, 'audio', 'p37');
+      await bus.send('p37-cmd', { act: 'audio', device: dev, auth });
+      if (p37AudioKeepTimer) clearInterval(p37AudioKeepTimer);
+      p37AudioKeepTimer = setInterval(async () => {
+        if (!p37AudioOn) return;
+        const ka = await signMasterCommand(masterKeys.privateKey, 'audio-keepalive', 'p37');
+        await bus.send('p37-cmd', { act: 'audio-keepalive', device: dev, auth: ka });
+      }, 10000);
+    }
   }
 
-  function stopP37Audio() {
+  async function stopP37Audio() {
+    const wasOn = p37AudioOn;
     p37AudioOn = false;
+    if (p37AudioKeepTimer) {
+      clearInterval(p37AudioKeepTimer);
+      p37AudioKeepTimer = null;
+    }
     if (p37AudioWs) {
       try { p37AudioWs.close(); } catch {}
       p37AudioWs = null;
@@ -612,9 +729,14 @@
     $('btnP37ToggleAudio').textContent = '🎙️ 調用 P37 麥克風';
     $('btnP37ToggleAudio').className = 'btn btn-primary btn-sm';
     if (!p37VideoOn) $('p37Placeholder').classList.remove('hidden');
+
+    if (wasOn && masterKeys) {
+      const auth = await signMasterCommand(masterKeys.privateKey, 'stop-audio', 'p37');
+      await bus.send('p37-cmd', { act: 'stop-audio', auth });
+    }
   }
 
-  // ==================== 產生只含公鑰的 iPhone 13 被控端配對連結 / 離線 QR Code ====================
+  // ==================== 產生只含公鑰的 iPhone 13 被控端配對 QR Code ====================
   function buildSensorPairUrl() {
     cfg.hubUrl = $('inputHubUrl').value.trim().replace(/\/+$/, '');
     saveCfg();
@@ -637,9 +759,7 @@
     const qr = window.qrcode(0, 'M');
     qr.addData(url);
     qr.make();
-    const wrap = $('qrSvgWrap');
-    // qrcode.createSvgTag 僅輸出純幾何 <svg><path/></svg>，無外部輸入字串
-    wrap.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2 });
+    $('qrSvgWrap').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2 });
     $('qrBox').classList.remove('hidden');
   }
 
@@ -709,6 +829,5 @@
     };
 
     await bus.connect(cfg.room, cfg.channelKey, cfg.hubUrl);
-    if (cfg.hubUrl) scanP37Devices();
   })();
 })();

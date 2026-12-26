@@ -365,6 +365,7 @@
     signMasterCommand,
     verifyMasterCommand,
     ReplayGuard,
+    ChannelCrypto,
     EncryptedBus
   };
 })();
